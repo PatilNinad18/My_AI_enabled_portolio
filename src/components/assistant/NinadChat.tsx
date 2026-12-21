@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { historyLimit, isPublicLink, questionLimit, readLines, type ChatStreamEvent, type ConversationTurn, type PublicLink } from '@/lib/assistant/protocol';
+import { AssistantStartupTimeout, postWhenReady } from '@/lib/assistant/client-chat';
 import RobotScene from './RobotScene';
 import MessageText from './MessageText';
 import styles from '@/styles/assistant.module.scss';
@@ -47,6 +48,7 @@ export default function NinadChat() {
   const [restored, setRestored] = useState(false);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState<Retry | null>(null);
   const [notice, setNotice] = useState('');
@@ -61,6 +63,15 @@ export default function NinadChat() {
   useEffect(() => {
     const frame = requestAnimationFrame(() => { setMessages(restoreMessages()); setRestored(true); });
     return () => { cancelAnimationFrame(frame); request.current?.abort(); };
+  }, []);
+
+  useEffect(() => {
+    // Start waking Render when the visitor opens the assistant. The first question
+    // can also trigger startup if the service has since gone idle.
+    const controller = new AbortController();
+    void fetch('/api/assistant', { cache: 'no-store', signal: controller.signal })
+      .then((response) => response.body?.cancel()).catch(() => {});
+    return () => controller.abort();
   }, []);
 
   useEffect(() => {
@@ -94,7 +105,7 @@ export default function NinadChat() {
     if (!active || !autoScroll.current) return;
     const frame = requestAnimationFrame(scrollToLatest);
     return () => cancelAnimationFrame(frame);
-  }, [active, messages, busy, error]);
+  }, [active, messages, busy, starting, error]);
 
   useEffect(() => {
     if (!input.current) return;
@@ -116,6 +127,7 @@ export default function NinadChat() {
     request.current?.abort();
     request.current = null;
     setBusy(false);
+    setStarting(false);
     setMessages((current) => current.filter(({ text }) => text));
   }
 
@@ -152,6 +164,7 @@ export default function NinadChat() {
     setRetry(null);
     setNotice('');
     setBusy(true);
+    setStarting(false);
     const turns: Message[] = [...earlier, { id: turnId, role: 'user', text: question, links: [] },
       { id: replyId, role: 'assistant', text: '', links: [] }];
     setMessages(turns.slice(-messageLimit));
@@ -163,10 +176,11 @@ export default function NinadChat() {
     }
 
     try {
-      const response = await fetch('/api/assistant', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ question, history }), signal: controller.signal,
+      const response = await postWhenReady(question, history, controller.signal, () => {
+        if (!controller.signal.aborted) setStarting(true);
       });
+      if (controller.signal.aborted) return;
+      setStarting(false);
       if (!response.ok) {
         const data = await response.json().catch(() => ({}));
         throw new ChatFailure(typeof data.message === 'string' ? data.message : 'The chat is unavailable. Please try again.',
@@ -196,13 +210,15 @@ export default function NinadChat() {
       if (!done) throw new ChatFailure('The response was interrupted. Please try again.');
     } catch (failure) {
       if (!controller.signal.aborted) {
-        if (failure instanceof ChatFailure) showRetry(failure.message, failure.retryAfter);
+        if (failure instanceof AssistantStartupTimeout) showRetry('The assistant is taking longer than usual to start. Your question is saved. Please try again.');
+        else if (failure instanceof ChatFailure) showRetry(failure.message, failure.retryAfter);
         else showRetry('Could not reach the chat. Please try again.');
       }
     } finally {
       if (request.current === controller) {
         request.current = null;
         setBusy(false);
+        setStarting(false);
         setMessages((current) => current.filter(({ text }) => text));
       }
     }
@@ -253,7 +269,7 @@ export default function NinadChat() {
               </article>
             );
           })}
-          {busy && <p className={styles.processing}><span className={styles.signal} aria-hidden="true" />{messages.at(-1)?.text ? 'Finishing up…' : 'Thinking…'}</p>}
+          {busy && <p className={styles.processing} role="status"><span className={styles.signal} aria-hidden="true" />{starting ? 'Starting the assistant… This can take about a minute.' : messages.at(-1)?.text ? 'Finishing up…' : 'Thinking…'}</p>}
           <div ref={end} />
         </div>
       )}

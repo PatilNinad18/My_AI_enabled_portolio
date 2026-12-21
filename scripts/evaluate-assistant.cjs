@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { createHmac } = require('node:crypto');
 const fs = require('node:fs');
 const Module = require('node:module');
 const path = require('node:path');
@@ -25,11 +26,12 @@ require.extensions['.ts'] = (module, filename) => {
 const { answer } = require('../src/lib/assistant/answer.ts');
 const { documents } = require('../src/lib/assistant/knowledge.ts');
 const { insufficientEvidence, outsideScope, presentChatEvent, readLines } = require('../src/lib/assistant/protocol.ts');
-const { readQuestion, InvalidRequest, visitorId } = require('../src/lib/assistant/limits.ts');
+const { readQuestion, InvalidRequest, visitorIdentity } = require('../src/lib/assistant/limits.ts');
 const { SqliteAssistantStore, RedisAssistantStore, storageKey } = require('../src/lib/assistant/store.ts');
 const { createProvider, ProviderError } = require('../src/lib/assistant/provider.ts');
 const { planQuery } = require('../src/lib/assistant/query.ts');
-const { POST } = require('../src/app/api/assistant/route.ts');
+const { GET, POST } = require('../src/app/api/assistant/route.ts');
+const { postWhenReady, AssistantStartupTimeout } = require('../src/lib/assistant/client-chat.ts');
 const os = require('node:os');
 const graph = require('../data/knowledge/graph.json');
 
@@ -360,17 +362,43 @@ async function reliabilityChecks() {
 
   const originalFetch = global.fetch;
   Object.assign(process.env, {
+    NODE_ENV: 'production',
     NINAD_AI_BACKEND: 'legacy',
     NINAD_AI_MODEL: 'test-model', NINAD_AI_API_KEY: 'test-key',
     NINAD_AI_BASE_URL: 'http://127.0.0.1:1', NINAD_AI_SQLITE_PATH: file,
-    NINAD_AI_CLIENT_IP_HEADER: 'x-test-peer', NINAD_AI_VISITOR_SECRET: 'only-for-the-test',
+    NINAD_AI_CLIENT_IP_HEADER: 'x-forwarded-for', NINAD_AI_VISITOR_SECRET: 'only-for-the-test',
   });
-  const req = (ip, question = 'What is TimeBoard?') => new Request('http://localhost/api/assistant', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-test-peer': ip }, body: JSON.stringify({ question, history: [] }),
+  // Populate the request-local store used by Netlify's real SDK. Headers remain ordinary request data.
+  const contextStore = globalThis[Symbol.for('@netlify/functions/request-context-store')];
+  const withNetlify = (ip, handle) => contextStore.run({ context: { ip } }, handle);
+  const req = (ip, question = 'What is TimeBoard?') => new Request('https://portfolio.example/api/assistant', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json', 'Origin': 'https://portfolio.example',
+      'Sec-Fetch-Site': 'same-origin', 'X-Nf-Client-Connection-Ip': ip,
+      'X-Forwarded-For': '198.51.100.10, 100.64.0.62',
+    },
+    body: JSON.stringify({ question, history: [] }),
   });
-  assert.equal(visitorId(req('2001:db8:aaaa:1::123'), true), visitorId(req('2001:db8:aaaa:1::789'), true));
-  assert.notEqual(visitorId(req('2001:db8:aaaa:1::123'), true), visitorId(req('2001:db8:aaaa:2::789'), true));
-  assert.equal(visitorId(req('192.0.2.5'), true), visitorId(req('::ffff:192.0.2.5'), true));
+  const id = (ip, request = req(ip)) => withNetlify(ip, () => visitorIdentity(request).id);
+  const invoke = (ip, question) => withNetlify(ip, () => POST(req(ip, question)));
+  const expected = (address) => createHmac('sha256', 'only-for-the-test').update(address).digest('hex');
+  assert.equal(id('192.0.2.5'), expected('192.0.2.5'));
+  assert.equal(id('192.0.2.5', req('198.51.100.20')), expected('192.0.2.5'));
+  assert.equal(id('192.0.2.5', new Request('https://portfolio.example/api/assistant')), expected('192.0.2.5'));
+  assert.equal(id('2001:0DB8:AAAA:0001:0000:0000:0000:0123'), expected('2001:db8:aaaa:1::/64'));
+  assert.equal(id('2001:db8:aaaa:1::123'), id('2001:db8:aaaa:1::789'));
+  assert.notEqual(id('2001:db8:aaaa:1::123'), id('2001:db8:aaaa:2::789'));
+  assert.equal(id('192.0.2.5'), id('::ffff:192.0.2.5'));
+  assert.equal(id('192.0.2.5'), id('0:0:0:0:0:FFFF:C000:0205'));
+  for (const malformed of [undefined, '', '192.0.2.5, 100.64.0.62', '192.0.2.5:443', '[2001:db8::1]', 'fe80::1%eth0', '192.000.2.5']) {
+    assert.throws(() => id(malformed, req('192.0.2.5')), { reason: 'invalid-client-ip' });
+  }
+  const localRequest = new Request('http://127.0.0.1/api/assistant', { headers: { 'X-Nf-Client-Connection-Ip': '192.0.2.5' } });
+  assert.throws(() => visitorIdentity(localRequest), { reason: 'missing-netlify-context' });
+  process.env.NODE_ENV = 'development';
+  assert.deepEqual(visitorIdentity(localRequest), { id: expected('127.0.0.1'), local: true });
+  process.env.NODE_ENV = 'production';
   try {
     let usage;
     let calls = 0;
@@ -405,7 +433,7 @@ async function reliabilityChecks() {
 
     global.fetch = async () => { throw new Error('a local answer attempted a network request'); };
     for (let index = 0; index < 15; index++) {
-      const response = await POST(req('192.0.2.2'));
+      const response = await invoke('192.0.2.2');
       assert.equal(response.status, 200);
       assert.match(response.headers.get('content-type'), /application\/x-ndjson/);
       const lines = [];
@@ -413,11 +441,11 @@ async function reliabilityChecks() {
       assert.match(collect(lines), /TimeBoard/);
       assert.equal(lines.at(-1).type, 'done');
     }
-    const response = await POST(req('192.0.2.2'));
+    const response = await invoke('192.0.2.2');
     assert.equal(response.status, 429);
     assert.ok(Number(response.headers.get('Retry-After')) > 0);
     assert.match((await response.json()).message, /15 questions per hour/);
-    const independent = await POST(req('192.0.2.3'));
+    const independent = await invoke('192.0.2.3');
     assert.equal(independent.status, 200);
     await independent.text();
 
@@ -425,26 +453,69 @@ async function reliabilityChecks() {
     delete process.env.NINAD_AI_BACKEND_URL;
     process.env.NINAD_AI_BACKEND_TOKEN = 'local-proxy-test-token-not-a-credential';
     let forwards = 0;
+    let healthCalls = 0;
+    let awake = false;
     global.fetch = async (url, options) => {
+      if (url === 'http://127.0.0.1:8000/healthz') {
+        healthCalls++;
+        return awake ? Response.json({ status: 'ok' }, { headers: { 'X-Ninad-Backend': 'fastapi' } })
+          : new Response('<html>Starting</html>', { status: 503, headers: { 'Content-Type': 'text/html' } });
+      }
       forwards++;
       assert.equal(url, 'http://127.0.0.1:8000/chat');
-      assert.match(options.headers['X-Ninad-Visitor'], /^[a-f0-9]{64}$/);
+      assert.equal(options.headers['X-Ninad-Visitor'], expected('192.0.2.4'));
       assert.equal(JSON.parse(options.body).question, 'What is his internship experience?');
       return new Response('data: {"type":"chunk","text":"Python response","grounded":true,"links":[]}\n\ndata: {"type":"done"}\n\n', {
         headers: { 'Content-Type': 'text/event-stream', 'X-Ninad-Backend': 'fastapi' },
       });
     };
-    const proxied = await POST(req('192.0.2.4', 'What is his internship experience?'));
+    const warming = await GET(req('192.0.2.4'));
+    assert.equal(warming.status, 202);
+    assert.deepEqual(await warming.json(), { status: 'starting' });
+    const pending = await invoke('192.0.2.4', 'What is his internship experience?');
+    assert.equal(pending.status, 202);
+    assert.equal(pending.headers.get('Retry-After'), '3');
+    assert.equal(forwards, 0);
+    awake = true;
+    assert.deepEqual(await (await GET(req('192.0.2.4'))).json(), { status: 'ready' });
+    const proxied = await invoke('192.0.2.4', 'What is his internship experience?');
     assert.equal(proxied.headers.get('X-Ninad-Backend'), 'fastapi');
     assert.match(await proxied.text(), /Python response/);
     assert.equal(forwards, 1);
+    assert.equal(healthCalls, 4);
+    assert.equal((await POST(req('192.0.2.4'))).status, 503);
+    assert.equal((await invoke('192.0.2.4, 100.64.0.62')).status, 503);
+    delete process.env.NINAD_AI_VISITOR_SECRET;
+    assert.equal((await invoke('192.0.2.4')).status, 503);
+    process.env.NINAD_AI_VISITOR_SECRET = 'only-for-the-test';
+    assert.equal(forwards, 1);
 
-    global.fetch = async () => { throw new Error('FastAPI offline'); };
-    const unavailable = await POST(req('192.0.2.4'));
-    assert.equal(unavailable.status, 503);
-    assert.notEqual(unavailable.headers.get('X-Ninad-Backend'), 'legacy');
+    global.fetch = async () => { throw new Error('FastAPI waking'); };
+    assert.equal((await invoke('192.0.2.4')).status, 202);
+    global.fetch = async (url) => url.endsWith('/healthz')
+      ? Response.json({ status: 'ok' }, { headers: { 'X-Ninad-Backend': 'fastapi' } })
+      : Response.json({ message: 'Too many questions' }, { status: 429, headers: { 'X-Ninad-Backend': 'fastapi', 'Retry-After': '60' } });
+    assert.equal((await invoke('192.0.2.4')).status, 429);
+
+    // Exercise the same client retry loop used by NinadChat.
+    let submissions = 0;
+    const startup = () => Response.json({ status: 'starting' }, { status: 202, headers: { 'Retry-After': '1' } });
+    global.fetch = async (_url, options) => {
+      submissions++;
+      assert.equal(JSON.parse(options.body).question, 'Queued question');
+      return submissions === 1 ? startup() : new Response('answer');
+    };
+    let startingNotices = 0;
+    const readyResponse = await postWhenReady('Queued question', [], new AbortController().signal, () => startingNotices++, 5000);
+    assert.equal(await readyResponse.text(), 'answer');
+    assert.equal(submissions, 2);
+    assert.equal(startingNotices, 1);
+    global.fetch = async () => startup();
+    await assert.rejects(postWhenReady('Queued question', [], new AbortController().signal, () => {}, 10), AssistantStartupTimeout);
+    const stopped = new AbortController();
+    await assert.rejects(postWhenReady('Queued question', [], stopped.signal, () => stopped.abort()), { name: 'AbortError' });
   } finally { global.fetch = originalFetch; }
-  console.log('PASS default FastAPI routing, no silent legacy fallback, legacy cache, SQLite durability, visitor isolation, HTTP 429, provider cooldown, partial output, timeout, token metrics, and streaming.');
+  console.log('PASS trusted Netlify context, IPv4/IPv6 canonicalization, header spoofing safeguards, FastAPI routing, visitor isolation, HTTP 429, legacy cache, SQLite durability, provider cooldown, partial output, timeout, token metrics, and streaming.');
 }
 
 async function run() {

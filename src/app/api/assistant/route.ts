@@ -1,17 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import { answer, type AnswerResult } from '@/lib/assistant/answer';
-import { InvalidRequest, isLocalRequest, readQuestion, visitorId, visitorWindow } from '@/lib/assistant/limits';
+import { InvalidRequest, readQuestion, VisitorIdentityError, visitorIdentity, visitorWindow } from '@/lib/assistant/limits';
 import { presentChatEvent, type ChatEvent } from '@/lib/assistant/protocol';
 import { createProvider, type TokenUsage } from '@/lib/assistant/provider';
-import { forwardToPython } from '@/lib/assistant/python-backend';
+import { forwardToPython, pythonReadiness } from '@/lib/assistant/python-backend';
 import { getAssistantStore, storageKey, type AssistantStore } from '@/lib/assistant/store';
 
 export const runtime = 'nodejs';
-export const maxDuration = 30;
+export const maxDuration = 45;
 
 const cache = { 'Cache-Control': 'no-store' };
 const errorResponse = (message: string, status: number, headers = {}) =>
   Response.json({ message }, { status, headers: { ...cache, ...headers } });
+
+export async function GET(request: Request) {
+  if (process.env.NINAD_AI_BACKEND === 'legacy') return Response.json({ status: 'ready' }, { headers: cache });
+  return pythonReadiness(request);
+}
 
 export async function POST(request: Request) {
   let input: Awaited<ReturnType<typeof readQuestion>>;
@@ -23,14 +28,16 @@ export async function POST(request: Request) {
       : errorResponse('Could not read the question.', 400);
   }
 
-  if (process.env.NINAD_AI_BACKEND !== 'legacy') {
-    try {
-      return await forwardToPython(request, input, visitorId(request, isLocalRequest(request)));
-    } catch {
-      console.warn('[ninad-ai] backend=fastapi source=proxy-error reason=visitor-identity');
-      return errorResponse('The assistant is temporarily unavailable. Please try again shortly.', 503, { 'Retry-After': '30' });
-    }
+  const backend = process.env.NINAD_AI_BACKEND === 'legacy' ? 'legacy' : 'fastapi';
+  let identity: ReturnType<typeof visitorIdentity>;
+  try {
+    identity = visitorIdentity(request);
+  } catch (error) {
+    const detail = error instanceof VisitorIdentityError ? error.reason : 'unavailable';
+    console.warn('[ninad-ai] backend=%s source=proxy-error reason=visitor-identity detail=%s', backend, detail);
+    return errorResponse('The assistant is temporarily unavailable. Please try again shortly.', 503, { 'Retry-After': '30' });
   }
+  if (backend === 'fastapi') return forwardToPython(request, input, identity.id);
 
   const requestId = randomUUID();
   const started = Date.now();
@@ -46,10 +53,8 @@ export async function POST(request: Request) {
 
   let store: AssistantStore;
   try {
-    const loopback = isLocalRequest(request);
-    const visitor = visitorId(request, loopback);
-    store = getAssistantStore(loopback);
-    const { retryMs } = await store.take(storageKey(`visitor:${visitor}`), visitorWindow, Date.now());
+    store = getAssistantStore(identity.local);
+    const { retryMs } = await store.take(storageKey(`visitor:${identity.id}`), visitorWindow, Date.now());
     if (retryMs > 0) {
       const retryAfter = Math.ceil(retryMs / 1000);
       const minutes = Math.ceil(retryAfter / 60);

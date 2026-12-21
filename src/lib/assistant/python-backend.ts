@@ -8,6 +8,56 @@ function unavailable(reason: string) {
   });
 }
 
+function backendConfig() {
+  const token = process.env.NINAD_AI_BACKEND_TOKEN;
+  try {
+    const url = new URL(process.env.NINAD_AI_BACKEND_URL?.trim() || 'http://127.0.0.1:8000');
+    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
+    if (!token || !/^[\x21-\x7e]{32,}$/.test(token) || url.username || url.password || url.search || url.hash
+      || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) return null;
+    return { base: url.href.replace(/\/$/, ''), token };
+  } catch {
+    return null;
+  }
+}
+
+function starting() {
+  return Response.json({ status: 'starting' }, {
+    status: 202, headers: { 'Cache-Control': 'no-store', 'Retry-After': '3' },
+  });
+}
+
+async function checkReadiness(base: string, signal: AbortSignal): Promise<Response | null> {
+  try {
+    const response = await fetch(`${base}/healthz`, {
+      cache: 'no-store', redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]),
+    });
+    if (response.ok && response.headers.get('X-Ninad-Backend') === 'fastapi') {
+      const result = await response.json();
+      if (result.status === 'ok') return null;
+    } else {
+      await response.body?.cancel();
+    }
+    // Render can return a loading page or gateway error while starting the instance.
+    if ([502, 503, 504].includes(response.status) || response.headers.get('Content-Type')?.includes('text/html') && response.ok) {
+      return starting();
+    }
+    return unavailable('unexpected-health-response');
+  } catch {
+    if (signal.aborted) throw signal.reason;
+    return starting();
+  }
+}
+
+export async function pythonReadiness(request: Request) {
+  const config = backendConfig();
+  if (!config) return unavailable('configuration');
+  return await checkReadiness(config.base, request.signal) ?? Response.json({ status: 'ready' }, {
+    headers: { 'Cache-Control': 'no-store' },
+  });
+}
+
 function publicEvent(value: unknown): ChatStreamEvent {
   if (!value || typeof value !== 'object' || !('type' in value)) throw new Error('Invalid upstream message');
   if (value.type === 'done') return { type: 'done' };
@@ -27,17 +77,17 @@ function publicEvent(value: unknown): ChatStreamEvent {
 }
 
 export async function forwardToPython(request: Request, input: { question: string; history: ConversationTurn[] }, visitor: string) {
-  const token = process.env.NINAD_AI_BACKEND_TOKEN;
+  const config = backendConfig();
+  if (!config) return unavailable('configuration');
+  // Return a retryable 202 before the question reaches FastAPI or consumes quota.
+  const pending = await checkReadiness(config.base, request.signal);
+  if (pending) return pending;
   const controller = new AbortController();
   const signal = AbortSignal.any([request.signal, controller.signal, AbortSignal.timeout(27000)]);
   try {
-    const url = new URL(process.env.NINAD_AI_BACKEND_URL?.trim() || 'http://127.0.0.1:8000');
-    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
-    if (!token || !/^[\x21-\x7e]{32,}$/.test(token) || url.username || url.password || url.search || url.hash
-      || (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) return unavailable('configuration');
-    const response = await fetch(url.href.replace(/\/$/, '') + '/chat', {
+    const response = await fetch(config.base + '/chat', {
       method: 'POST', cache: 'no-store', redirect: 'error', signal,
-      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', 'X-Ninad-Visitor': visitor },
+      headers: { Authorization: `Bearer ${config.token}`, 'Content-Type': 'application/json', 'X-Ninad-Visitor': visitor },
       body: JSON.stringify(input),
     });
     if (response.headers.get('X-Ninad-Backend') !== 'fastapi') {

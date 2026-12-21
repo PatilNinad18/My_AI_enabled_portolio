@@ -1,5 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { isIP } from 'node:net';
+import { getContext } from '@netlify/functions';
 import { historyLimit, questionLimit, type ConversationTurn } from './protocol';
 
 export class InvalidRequest extends Error {
@@ -9,12 +10,9 @@ export class InvalidRequest extends Error {
 const maxBytes = 24_576;
 export const visitorWindow = [{ limit: 15, ms: 60 * 60_000 }];
 
-export function isLocalRequest(request: Request) {
-  try {
-    const hostname = new URL(`http://${request.headers.get('host') ?? new URL(request.url).host}`).hostname;
-    return ['localhost', '127.0.0.1', '[::1]'].includes(hostname);
-  } catch {
-    return false;
+export class VisitorIdentityError extends Error {
+  constructor(public readonly reason: 'missing-secret' | 'missing-netlify-context' | 'invalid-client-ip') {
+    super('A trusted visitor identity is required');
   }
 }
 
@@ -32,15 +30,34 @@ function networkAddress(address: string) {
   const start = left.split(':').filter(Boolean);
   const end = right?.split(':').filter(Boolean) ?? [];
   if (right !== undefined) start.push(...Array<string>(8 - start.length - end.length).fill('0'), ...end);
+  // Preserve the same rate-limit bucket when IPv6 clients rotate their interface address.
   return `${start.slice(0, 4).join(':')}::/64`;
 }
 
-export function visitorId(request: Request, loopback: boolean) {
-  const header = process.env.NINAD_AI_CLIENT_IP_HEADER?.trim();
-  const address = header ? networkAddress(request.headers.get(header)?.trim() ?? '') : loopback ? 'localhost' : undefined;
-  const secret = process.env.NINAD_AI_VISITOR_SECRET?.trim() || (loopback ? 'ninad-ai-local' : undefined);
-  if (!address || !secret) throw new Error('A trusted visitor identity is required');
-  return createHmac('sha256', secret).update(address).digest('hex');
+export function visitorIdentity(request: Request) {
+  const secret = process.env.NINAD_AI_VISITOR_SECRET?.trim();
+  if (!secret) throw new VisitorIdentityError('missing-secret');
+
+  let context: ReturnType<typeof getContext> | undefined;
+  try {
+    context = getContext();
+  } catch {
+    // The Netlify SDK has no active request context under plain Next.js.
+  }
+
+  let ip = context?.ip;
+  if (!context) {
+    const hostname = new URL(request.url).hostname;
+    if (process.env.NODE_ENV !== 'development' || process.env.AWS_LAMBDA_FUNCTION_NAME
+      || !['localhost', '127.0.0.1', '[::1]'].includes(hostname)) {
+      throw new VisitorIdentityError('missing-netlify-context');
+    }
+    ip = hostname === '[::1]' ? '::1' : '127.0.0.1';
+  }
+
+  const address = typeof ip === 'string' ? networkAddress(ip.trim()) : undefined;
+  if (!address) throw new VisitorIdentityError('invalid-client-ip');
+  return { id: createHmac('sha256', secret).update(address).digest('hex'), local: !context };
 }
 
 function clean(value: unknown): string {
